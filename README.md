@@ -80,6 +80,8 @@ flowchart LR
 
 - Works even if you only use desktop or web apps — silently refreshes in a hidden console with **zero prompts and zero quota deducted**.
 - Automatically pauses background polling after **5 minutes of inactivity** and refreshes as soon as you return.
+- Skips the automatic check for a provider whose `statusLine` hook has just pushed live quota while you use `agy` or `claude` in a terminal. (It still checks directly at least every 15 minutes, and `↻` always checks everything.)
+- Logs each refresh result, duration, and failure reason to `refresh.log` in the data folder (Windows: `%LOCALAPPDATA%\AIUsageBar`).
 
 ---
 
@@ -137,7 +139,7 @@ python3 macos/build_macos.py
 ```
 
 ### Automated Releases (GitHub Actions)
-Pushing a version tag (e.g. `git tag v1.8.9 && git push origin v1.8.9`) automatically builds both **`AIUsageBar-Setup.exe`** (Windows) and **`AIUsageBar-macOS.dmg`** (macOS) via [`.github/workflows/release.yml`](.github/workflows/release.yml) and publishes them to GitHub Releases.
+Pushing a version tag (e.g. `git tag v1.8.10 && git push origin v1.8.10`) automatically builds both **`AIUsageBar-Setup.exe`** (Windows) and **`AIUsageBar-macOS.dmg`** (macOS) via [`.github/workflows/release.yml`](.github/workflows/release.yml) and publishes them to GitHub Releases.
 
 ---
 

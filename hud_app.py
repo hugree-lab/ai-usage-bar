@@ -33,7 +33,12 @@ from typing import Any, Dict, List, Optional, Tuple
 if sys.platform == "win32":
     from ctypes import wintypes
 
-from background_refresher import read_latest_codex_session_limits, refresh_all_silent
+from background_refresher import (
+    log_refresh,
+    providers_due_for_probe,
+    read_latest_codex_session_limits,
+    refresh_all_silent,
+)
 from hooks_manager import (
     ensure_default_hooks_if_unset,
     find_agy_cli,
@@ -1928,6 +1933,7 @@ class QuotaHUDApp:
         self._refreshing: bool = False
         self._paused_for_idle: bool = False
         self._last_auto_refresh: float = 0.0
+        self._last_probe_at: Dict[str, float] = {}
         self._codex_poll_counter: int = 0
         self._theme_poll_counter: int = 0
         self._last_applied_dark: bool = self._is_dark_theme()
@@ -4200,22 +4206,31 @@ class QuotaHUDApp:
         if self.cfg["auto_refresh"]:
             self._trigger_refresh()
 
-    def _trigger_refresh(self) -> None:
+    def _trigger_refresh(self, auto: bool = False) -> None:
         if self._refreshing:
             return
-        self._refreshing = True
+        now = time.time()
         self._paused_for_idle = False
-        self._last_auto_refresh = time.time()
+        self._last_auto_refresh = now
+        enabled = targets = self._enabled_providers()
+        if auto:
+            targets = providers_due_for_probe(enabled, self.state, self._last_probe_at, self._refresh_interval_sec(), now)
+            skipped = [p for p in enabled if p not in targets]
+            if skipped:
+                log_refresh(f"{','.join(skipped)} skipped (CLI hook data is fresh)")
+            if not targets:
+                return
+        self._last_probe_at.update({p: now for p in targets})
+        self._refreshing = True
         self._render_icon_btn(self._btn_refresh)
-        targets = self._enabled_providers()
         lang = self._lang()
 
         def _worker() -> None:
             results: Dict[str, Tuple[bool, str]] = {}
             try:
                 results = refresh_all_silent(targets, lang=lang)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_refresh(f"refresh CRASH {type(exc).__name__}: {exc}")
             finally:
                 self._pending_refresh_results = results
                 self._action_queue.put("refresh_done")
@@ -4284,9 +4299,9 @@ class QuotaHUDApp:
                 if self._paused_for_idle:
                     self._paused_for_idle = False
                     if time.time() - self._last_auto_refresh >= 60:
-                        self._trigger_refresh()
+                        self._trigger_refresh(auto=True)
                 elif time.time() - self._last_auto_refresh >= interval:
-                    self._trigger_refresh()
+                    self._trigger_refresh(auto=True)
         self.root.after(15000, self._auto_refresh_tick)
 
     def _reconnect_hooks(self) -> Tuple[bool, bool]:

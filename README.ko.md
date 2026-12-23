@@ -80,6 +80,8 @@ flowchart LR
 
 - 데스크톱 앱·웹만 사용해도 백그라운드에서 **프롬프트 전송·사용량 차감 없이** 자동 갱신됩니다.
 - 5분 이상 키보드/마우스 입력이 없으면 백그라운드 조회를 쉬고, 복귀 시 즉시 최신 값을 불러옵니다.
+- 터미널에서 `agy`·`claude`를 쓰는 동안 `statusLine` 훅이 방금 최신 값을 보냈다면 해당 서비스의 자동 조회를 건너뜁니다. (최소 15분에 한 번은 직접 조회하며, `↻` 버튼은 항상 전부 조회합니다.)
+- 갱신 결과·소요 시간·실패 이유는 데이터 폴더(Windows: `%LOCALAPPDATA%\AIUsageBar`)의 `refresh.log`에 기록됩니다.
 
 ---
 
@@ -138,7 +140,7 @@ python3 macos/build_macos.py
 ```
 
 ### GitHub Actions 자동 릴리스
-버전 태그(`git tag v1.8.9 && git push origin v1.8.9`)를 푸시하면 [`.github/workflows/release.yml`](.github/workflows/release.yml)가 Windows용 `AIUsageBar-Setup.exe`와 macOS용 `AIUsageBar-macOS.dmg`를 자동 빌드해 GitHub Releases에 첨부합니다.
+버전 태그(`git tag v1.8.10 && git push origin v1.8.10`)를 푸시하면 [`.github/workflows/release.yml`](.github/workflows/release.yml)가 Windows용 `AIUsageBar-Setup.exe`와 macOS용 `AIUsageBar-macOS.dmg`를 자동 빌드해 GitHub Releases에 첨부합니다.
 
 ---
 

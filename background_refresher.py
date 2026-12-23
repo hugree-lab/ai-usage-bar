@@ -44,6 +44,7 @@ PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_SUSPENDED = 0x00000004
 CREATE_NO_WINDOW = 0x08000000
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
 STARTF_USESHOWWINDOW = 0x00000001
 STARTF_USESTDHANDLES = 0x00000100
 SW_HIDE = 0
@@ -51,6 +52,19 @@ JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 DESKTOP_ALL_ACCESS = 0x000F01FF
 HIDDEN_DESKTOP_NAME = "AIUsageBar_HiddenDesk"
+
+# Every 15 minutes agy spawns a detached `agy --bg-updater`, whose `agy --version` child has no
+# console to inherit. Windows allocates a new one and, when Windows Terminal is the default
+# terminal, hands it off over COM to WindowsTerminal.exe on the user's VISIBLE desktop, so
+# lpDesktop / SW_HIDE / CREATE_NO_WINDOW on our side cannot contain it. The probe's job object
+# also kills the updater mid-download, so it could never finish an update from here anyway.
+# Only the literal "true" works; agy silently ignores "1".
+AGY_PROBE_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+
+REFRESH_LOG_PATH = DATA_DIR / "refresh.log"
+REFRESH_LOG_MAX_BYTES = 256 * 1024
+HOOK_FRESH_SEC = 90.0  # quota this recent can only come from a CLI hook, not our previous probe
+MAX_PROBE_GAP_SEC = 900.0  # always verify with a real probe at least this often
 
 
 if sys.platform == "win32":
@@ -285,7 +299,10 @@ def _is_on_hidden_desktop() -> bool:
 
 def _ensure_hidden_desktop() -> Optional[str]:
     """Create/keep an invisible Win32 Desktop so child & grandchild console processes
-    (cmd.exe, conhost.exe, git.exe, reg.exe, bash.exe) can NEVER flash on the user's screen.
+    (cmd.exe, conhost.exe, git.exe, reg.exe, bash.exe) stay off the user's screen.
+
+    Exception: a descendant that allocates a brand-new visible console can still be handed off
+    to Windows Terminal on the interactive desktop (see `AGY_PROBE_ENV`).
     """
     global _hidden_desk_handle
     if sys.platform != "win32" or _user32 is None:
@@ -320,6 +337,13 @@ def _close_hidden_desktop() -> None:
 
 
 atexit.register(_close_hidden_desktop)
+
+
+def _win_env_block(extra_env: Dict[str, str]) -> Any:
+    """Build a CreateProcessW Unicode environment block: this process's env plus `extra_env`."""
+    env = dict(os.environ)  # keys are already upper-cased on Windows
+    env.update({k.upper(): v for k, v in extra_env.items()})
+    return ctypes.create_unicode_buffer("".join(f"{k}={env[k]}\0" for k in sorted(env)))
 
 
 def _posix_env() -> Dict[str, str]:
@@ -567,6 +591,7 @@ def _spawn_posix_pty(
     rows: int,
     timeout: float,
     on_tick: Callable[[_VTScreen, float, Callable[[bytes], None]], bool],
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> _VTScreen:
     """POSIX (macOS / Linux) pseudo-terminal runner using pty.openpty + subprocess.Popen.
 
@@ -587,7 +612,7 @@ def _spawn_posix_pty(
     except Exception:
         pass
 
-    env = _posix_env()
+    env = {**_posix_env(), **(extra_env or {})}
     try:
         proc = subprocess.Popen(
             argv,
@@ -669,10 +694,11 @@ def _spawn_conpty(
     rows: int,
     timeout: float,
     on_tick: Callable[[_VTScreen, float, Callable[[bytes], None]], bool],
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> _VTScreen:
     """Run a CLI inside a hidden PTY (Windows ConPTY or macOS/POSIX pty)."""
     if sys.platform != "win32":
-        return _spawn_posix_pty(cmd_line, cwd, cols, rows, timeout, on_tick)
+        return _spawn_posix_pty(cmd_line, cwd, cols, rows, timeout, on_tick, extra_env)
     in_r, in_w = wintypes.HANDLE(), wintypes.HANDLE()
     out_r, out_w = wintypes.HANDLE(), wintypes.HANDLE()
     sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
@@ -727,10 +753,11 @@ def _spawn_conpty(
             hjob = None
 
     cmd_buf = ctypes.create_unicode_buffer(cmd_line)
+    env_block = _win_env_block(extra_env) if extra_env else None
     ok = kernel32.CreateProcessW(
         None, cmd_buf, None, None, False,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-        None, cwd, ctypes.byref(si), ctypes.byref(pi),
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+        env_block, cwd, ctypes.byref(si), ctypes.byref(pi),
     )
     if not ok:
         if hjob:
@@ -851,7 +878,7 @@ def refresh_antigravity_silent(timeout: float = 15.0, lang: str = "ko") -> Tuple
     log_dir, logs_before = _snapshot_agy_logs()
     scr: Optional[_VTScreen] = None
     try:
-        scr = _spawn_conpty(f'"{agy_exe}"', str(Path.home()), 100, 30, timeout, _on_tick)
+        scr = _spawn_conpty(f'"{agy_exe}"', str(Path.home()), 100, 30, timeout, _on_tick, extra_env=AGY_PROBE_ENV)
     except Exception as exc:
         return False, tr(lang, "ref_agy_err", exc=exc)
     finally:
@@ -1346,7 +1373,7 @@ def _query_codex_app_server(codex_exe: str, timeout: float = 6.5) -> Optional[Di
     try:
         assert proc.stdin is not None
         reqs = [
-            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.9"}}},
+            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.10"}}},
             {"method": "initialized", "params": {}},
             {"method": "account/rateLimits/read", "id": 2, "params": {}},
         ]
@@ -1415,18 +1442,61 @@ def refresh_codex_silent(timeout: float = 7.0, lang: str = "ko") -> Tuple[bool, 
     return False, tr(lang, "ref_cdx_missing")
 
 
+def log_refresh(message: str) -> None:
+    """Append one line to refresh.log, keeping the newest half once it outgrows its cap."""
+    try:
+        REFRESH_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if REFRESH_LOG_PATH.exists() and REFRESH_LOG_PATH.stat().st_size >= REFRESH_LOG_MAX_BYTES:
+            tail = REFRESH_LOG_PATH.read_bytes()[-REFRESH_LOG_MAX_BYTES // 2:]
+            REFRESH_LOG_PATH.write_bytes(tail.partition(b"\n")[2])
+        with open(REFRESH_LOG_PATH, "a", encoding="utf-8", newline="\n") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+    except OSError:
+        pass
+
+
+def providers_due_for_probe(
+    providers: List[str],
+    state: Dict[str, Any],
+    last_probe_at: Dict[str, float],
+    interval_sec: float,
+    now: float,
+) -> List[str]:
+    """Drop providers whose CLI statusLine hook has just pushed live quota.
+
+    Probing those again would only start dozens of short-lived processes for the same numbers.
+    """
+    fresh_sec = min(HOOK_FRESH_SEC, interval_sec / 2.0)
+    due: List[str] = []
+    for prov in providers:
+        age = now - float((state.get(prov) or {}).get("quota_updated_at") or 0.0)
+        probed_recently = now - last_probe_at.get(prov, 0.0) < MAX_PROBE_GAP_SEC
+        if not (0.0 <= age < fresh_sec and probed_recently):
+            due.append(prov)
+    return due
+
+
 def _refresh_all_in_process(
     enabled_providers: Optional[List[str]] = None,
     lang: str = "ko",
 ) -> Dict[str, Tuple[bool, str]]:
     targets = set(enabled_providers or ["antigravity", "claude"])
+    probes = {
+        "antigravity": refresh_antigravity_silent,
+        "claude": refresh_claude_silent,
+        "codex": refresh_codex_silent,
+    }
     results: Dict[str, Tuple[bool, str]] = {}
-    if "antigravity" in targets:
-        results["antigravity"] = refresh_antigravity_silent(lang=lang)
-    if "claude" in targets:
-        results["claude"] = refresh_claude_silent(lang=lang)
-    if "codex" in targets:
-        results["codex"] = refresh_codex_silent(lang=lang)
+    for prov, probe in probes.items():
+        if prov not in targets:
+            continue
+        start = time.monotonic()
+        try:
+            ok, msg = results[prov] = probe(lang=lang)
+        except Exception as exc:
+            log_refresh(f"{prov} CRASH {time.monotonic() - start:.1f}s {type(exc).__name__}: {exc}")
+            raise
+        log_refresh(f"{prov} {'ok' if ok else 'FAIL'} {time.monotonic() - start:.1f}s {msg}")
     return results
 
 
@@ -1486,8 +1556,9 @@ def _refresh_all_via_hidden_worker(
                             parsed[str(k)] = (bool(v[0]), str(v[1]))
                     if parsed:
                         return parsed
-    except Exception:
-        pass
+        log_refresh(f"worker FAIL no result (exit code {_rc})")
+    except Exception as exc:
+        log_refresh(f"worker CRASH {type(exc).__name__}: {exc}")
     finally:
         try:
             out_path.unlink(missing_ok=True)
