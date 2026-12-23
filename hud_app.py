@@ -7,23 +7,30 @@ Windows 11 Dark/Light auto theme, multi-monitor, hover reset tooltips, and thres
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+BASE_DIR_LOCAL = Path(__file__).resolve().parent
+if str(BASE_DIR_LOCAL) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR_LOCAL))
+
+# Fast-path headless hidden-desktop refresh worker: exits before loading Tk / Pillow / Tray
+if __name__ == "__main__" and "--refresh-worker" in sys.argv:
+    from background_refresher import run_refresh_worker_cli
+
+    raise SystemExit(run_refresh_worker_cli(sys.argv[1:]))
+
 import ctypes
 import queue
-import sys
 import threading
 import time
 import tkinter as tk
 import tkinter.messagebox as messagebox
 import traceback
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 if sys.platform == "win32":
     from ctypes import wintypes
-
-BASE_DIR_LOCAL = Path(__file__).resolve().parent
-if str(BASE_DIR_LOCAL) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR_LOCAL))
 
 from background_refresher import read_latest_codex_session_limits, refresh_all_silent
 from hooks_manager import (
@@ -4307,7 +4314,16 @@ class QuotaHUDApp:
         changed = mtime != self._last_mtime
         if changed:
             self._last_mtime = mtime
+            prev_state = self.state
             self.state = load_state()
+            # Clear stale refresh/auth warnings immediately if a CLI hook pushed fresher quota data
+            for prov in ALL_PROVIDERS:
+                prev_p = prev_state.get(prov) if isinstance(prev_state.get(prov), dict) else {}
+                new_p = self.state.get(prov) if isinstance(self.state.get(prov), dict) else {}
+                prev_qts = float(prev_p.get("quota_updated_at") or prev_p.get("updated_at") or 0.0)
+                new_qts = float(new_p.get("quota_updated_at") or new_p.get("updated_at") or 0.0)
+                if new_qts > prev_qts:
+                    self._last_refresh_status.pop(prov, None)
             append_history_snapshot(self.state, now)
 
         self._check_notifications(now)
@@ -4425,6 +4441,20 @@ class QuotaHUDApp:
         )
         return crit
 
+    def _is_auth_error(self, prov: str) -> bool:
+        st = self._last_refresh_status.get(prov)
+        if not st or st[0] or not st[1]:
+            return False
+        low = str(st[1]).lower()
+        return any(tok in low for tok in ("/login", "로그인", "sign in", "sign-in", "신뢰", "trust"))
+
+    def _auth_hint_for(self, prov: str) -> str:
+        if prov == "claude":
+            return self._t("auth_hint_cld")
+        if prov == "antigravity":
+            return self._t("auth_hint_agy")
+        return ""
+
     def _update_compact_provider_views(
         self,
         prov: str,
@@ -4454,6 +4484,7 @@ class QuotaHUDApp:
         accent = pal[accent_key]
         inner_accent = pal[inner_key]
         reset_word = self._t("reset_short")
+        auth_err = self._is_auth_error(prov)
 
         if is_5h_pri:
             top_bkt, bot_bkt = s5_bkt, wk_bkt
@@ -4482,14 +4513,14 @@ class QuotaHUDApp:
         bot_marker = self._pace_marker_for(bot_bkt, bot_win, now, mode)
         m_col = pal["text_pri"]
 
-        top_crit = emph and p_top is not None and not exp_top and is_crit_level(p_top, mode)
-        top_warn = p_top is not None and not exp_top and is_warn_level(p_top, mode)
-        bot_urgent = emph and p_bot is not None and not exp_bot and is_warn_level(p_bot, mode)
-        bot_crit = emph and p_bot is not None and not exp_bot and is_crit_level(p_bot, mode)
-        border_override = pal["low"] if (top_crit or bot_crit) else None
+        top_crit = (not auth_err) and emph and p_top is not None and not exp_top and is_crit_level(p_top, mode)
+        top_warn = (not auth_err) and p_top is not None and not exp_top and is_warn_level(p_top, mode)
+        bot_urgent = (not auth_err) and emph and p_bot is not None and not exp_bot and is_warn_level(p_bot, mode)
+        bot_crit = (not auth_err) and emph and p_bot is not None and not exp_bot and is_crit_level(p_bot, mode)
+        border_override = pal["warn"] if auth_err else (pal["low"] if (top_crit or bot_crit) else None)
 
         ut = self._ui_theme()
-        mood = "crit" if (top_crit or bot_crit) else ("warn" if (top_warn or bot_urgent) else "ok")
+        mood = "warn" if auth_err else ("crit" if (top_crit or bot_crit) else ("warn" if (top_warn or bot_urgent) else "ok"))
 
         # Theme-specific signature bar colors: RPG HP/MP, Retro 2001 Lime Green!
         if ut == "rpg":
@@ -4527,7 +4558,29 @@ class QuotaHUDApp:
             r_photo = self._get_paper_plane_photo(bar_col_top, "crit" if top_crit else "ok")
         elif bar_style == "paper_sea" and style == "dual":
             r_photo = self._get_paper_boat_photo(bar_col_top, "crit" if top_crit else "ok")
-        if p_top is None:
+        if auth_err:
+            # Surface expired/missing CLI sign-in right on the compact row so stale cached
+            # numbers from days ago are never mistaken for live quota.
+            auth_hint = self._auth_hint_for(prov)
+            row["pct"].configure(text="--%", fg=pal["warn"])
+            row["sub"].configure(text=self._t("auth_req_short"), fg=pal["warn"], font=self._font_small_bold)
+            if style == "slim":
+                draw_stacked_dual_bar(
+                    row["bar"], None, pal["warn"], None, pal["warn"], width=102,
+                    track_color=pal["bg_track"], top_pace_pct=None, bot_pace_pct=None,
+                    marker_color=m_col, bot_urgent=False, bar_style=bar_style,
+                    border_color=pal["border"], highlight_color=hi_col,
+                )
+            else:
+                draw_rounded_bar(
+                    row["bar"], None, pal["warn"], width=102, height=pri_h,
+                    track_color=pal["bg_track"], bar_style=bar_style,
+                    border_color=pal["border"], highlight_color=hi_col,
+                    tortoise_photo=t_photo,
+                )
+            tray_tip = f"{self._t('tray_auth_req')} ({auth_hint})" if auth_hint else self._t("tray_auth_req")
+            tray_info = (None, tray_tip)
+        elif p_top is None:
             row["pct"].configure(text="--%", fg=pal["text_muted"])
             row["sub"].configure(text=empty_sub, fg=pal["text_muted"], font=self._font_small)
             if style == "slim":
@@ -4544,7 +4597,7 @@ class QuotaHUDApp:
                     border_color=pal["border"], highlight_color=hi_col,
                     tortoise_photo=t_photo,
                 )
-            tray_info: Tuple[Optional[float], str] = (None, empty_sub)
+            tray_info = (None, empty_sub)
         else:
             row["pct"].configure(
                 text=reset_word if exp_top else format_pct_compact(p_top, mode),
@@ -4617,7 +4670,15 @@ class QuotaHUDApp:
             b_h = sec_urg_h if bot_urgent else sec_h
             if int(row["bar_5h"].cget("height")) != b_h:
                 row["bar_5h"].configure(height=b_h)
-            if p_bot is None:
+            if auth_err:
+                row["pct_5h"].configure(text="--%", fg=pal["text_muted"], font=self._font_pct_sm)
+                row["sub_5h"].configure(text=self._auth_hint_for(prov), fg=pal["warn"])
+                draw_rounded_bar(
+                    row["bar_5h"], None, pal["warn"], width=102, height=sec_h,
+                    track_color=pal["bg_track"], bar_style=bar_style,
+                    border_color=pal["border"], highlight_color=hi_col, is_secondary=True,
+                )
+            elif p_bot is None:
                 row["pct_5h"].configure(text="--%", fg=pal["text_muted"], font=self._font_pct_sm)
                 row["sub_5h"].configure(text="", fg=pal["text_muted"])
                 draw_rounded_bar(
@@ -4663,6 +4724,11 @@ class QuotaHUDApp:
             if int(cv.cget("width")) != r_size:
                 cv.configure(width=r_size, height=r_size)
 
+            ring_outer_pct = None if auth_err else disp_top
+            ring_inner_pct = None if auth_err else disp_bot
+            ring_outer_col = pal["warn"] if auth_err else bar_col_top
+            ring_inner_col = pal["warn"] if auth_err else bar_col_bot
+
             cache_key = (
                 r_size,
                 ow,
@@ -4671,10 +4737,10 @@ class QuotaHUDApp:
                 pal["border"],
                 hi_col,
                 pal["bg_track"],
-                None if disp_top is None else round(disp_top, 1),
-                bar_col_top,
-                None if disp_bot is None else round(disp_bot, 1),
-                bar_col_bot,
+                None if ring_outer_pct is None else round(ring_outer_pct, 1),
+                ring_outer_col,
+                None if ring_inner_pct is None else round(ring_inner_pct, 1),
+                ring_inner_col,
             )
             cached = self._ring_photo_cache.get(prov)
             if cached is not None and cached[0] == cache_key:
@@ -4682,10 +4748,10 @@ class QuotaHUDApp:
             else:
                 png = render_dual_ring_png(
                     size=r_size,
-                    outer_pct=disp_top,
-                    outer_col=bar_col_top,
-                    inner_pct=disp_bot,
-                    inner_col=bar_col_bot,
+                    outer_pct=ring_outer_pct,
+                    outer_col=ring_outer_col,
+                    inner_pct=ring_inner_pct,
+                    inner_col=ring_inner_col,
                     track_col=pal["bg_track"],
                     outer_w=ow,
                     inner_w=eff_iw,
@@ -4699,7 +4765,10 @@ class QuotaHUDApp:
             rc["photo"] = photo
             cv.delete("all")
             cv.create_image(r_size // 2, r_size // 2, image=photo)
-            if p_top is None:
+            if auth_err:
+                center_txt = "⚠\uFE0E"
+                center_col = pal["warn"]
+            elif p_top is None:
                 center_txt = "--%"
                 center_col = pal["text_muted"]
             elif exp_top:
@@ -4711,26 +4780,34 @@ class QuotaHUDApp:
             cv.create_text(r_size // 2, r_size // 2, text=center_txt, fill=center_col, font=c_font)
 
             # Ring card bottom sub-text
-            if p_top is None and p_bot is None:
-                ring_sub = empty_sub
+            if auth_err:
+                auth_hint = self._auth_hint_for(prov)
+                ring_sub = (
+                    f"{self._t('auth_req_ring')}\n{auth_hint}" if (auth_hint and n_enabled >= 3)
+                    else (f"{self._t('auth_req_ring')} · {auth_hint}" if auth_hint else self._t("auth_req_ring"))
+                )
+                rc["sub"].configure(text=ring_sub, fg=pal["warn"], font=self._font_ring_sub_bold)
             else:
-                bot_str = (
-                    f"{sec_row_tag} {reset_word}" if exp_bot else f"{sec_row_tag} {p_bot:.0f}%"
-                ) if p_bot is not None else f"{sec_row_tag} --"
-                if model_badge is not None:
-                    mb_str = f"{model_badge[0]} {model_badge[1]:.0f}%"
-                    ring_sub = f"{bot_str}\n{mb_str}" if n_enabled >= 3 else f"{bot_str} · {mb_str}"
+                if p_top is None and p_bot is None:
+                    ring_sub = empty_sub
                 else:
-                    cd_bot = format_countdown(bot_bkt["resets_at"], compact=True, now=now, lang=lang) if p_bot is not None else ""
-                    if cd_bot and not exp_bot:
-                        ring_sub = f"{bot_str}\n{cd_bot}" if n_enabled >= 3 else f"{bot_str} · {cd_bot}"
+                    bot_str = (
+                        f"{sec_row_tag} {reset_word}" if exp_bot else f"{sec_row_tag} {p_bot:.0f}%"
+                    ) if p_bot is not None else f"{sec_row_tag} --"
+                    if model_badge is not None:
+                        mb_str = f"{model_badge[0]} {model_badge[1]:.0f}%"
+                        ring_sub = f"{bot_str}\n{mb_str}" if n_enabled >= 3 else f"{bot_str} · {mb_str}"
                     else:
-                        ring_sub = bot_str
-            rc["sub"].configure(
-                text=ring_sub,
-                fg=(col_bot if bot_urgent else (pal["text_sec"] if p_top is not None else pal["text_muted"])),
-                font=self._font_ring_sub_bold if bot_urgent else self._font_ring_sub,
-            )
+                        cd_bot = format_countdown(bot_bkt["resets_at"], compact=True, now=now, lang=lang) if p_bot is not None else ""
+                        if cd_bot and not exp_bot:
+                            ring_sub = f"{bot_str}\n{cd_bot}" if n_enabled >= 3 else f"{bot_str} · {cd_bot}"
+                        else:
+                            ring_sub = bot_str
+                rc["sub"].configure(
+                    text=ring_sub,
+                    fg=(col_bot if bot_urgent else (pal["text_sec"] if p_top is not None else pal["text_muted"])),
+                    font=self._font_ring_sub_bold if bot_urgent else self._font_ring_sub,
+                )
 
         return tray_info
 
@@ -4785,22 +4862,34 @@ class QuotaHUDApp:
             self._update_metric_slot(self._agy_slots["weekly_argon"], agy_ar, now, mode, empty_hint=self._t("none_avail"), window_sec=WEEKLY_WINDOW_SEC),
             self._update_metric_slot(self._agy_slots["session_5h"], agy_5h, now, mode, empty_hint=self._t("waiting"), window_sec=SESSION_5H_WINDOW_SEC),
         ))
-        self._style_card_shell(self._card_refs["antigravity"]["shell"], border_override=pal["low"] if agy_crit else None)
+        agy_status = self._last_refresh_status.get("antigravity")
+        agy_auth_err = self._is_auth_error("antigravity")
+        agy_err = bool(agy_status and not agy_status[0] and agy_status[1])
+        self._style_card_shell(
+            self._card_refs["antigravity"]["shell"],
+            border_override=pal["warn"] if agy_auth_err else (pal["low"] if agy_crit else None),
+        )
 
         agy_foot_parts = []
-        if agy_data.get("model"):
-            agy_foot_parts.append(str(agy_data["model"]))
-        p_3p = bucket_display_pct(agy_3p, mode)
-        if p_3p is not None:
-            agy_foot_parts.append(f"3P {p_3p:.0f}%")
-        agy_pace = compute_pace(bucket_display_pct(primary_a, "used"), primary_a.get("resets_at"), WEEKLY_WINDOW_SEC, now=now, mode=mode, lang=lang)
-        if agy_pace and not primary_a["expired"]:
-            agy_foot_parts.append(agy_pace["short"])
-        if p_a is None:
+        if agy_auth_err:
+            agy_foot_parts.append(f"⚠\uFE0E {agy_status[1]}")
+        elif p_a is None:
             agy_foot_parts = [self._diagnostic_hint("antigravity", self._t("hint_agy"))]
-        elif not agy_foot_parts:
-            agy_foot_parts.append(self._t("hint_agy"))
-        self._agy_footer.configure(text=truncate_text(" · ".join(agy_foot_parts), 40))
+        else:
+            if agy_data.get("model"):
+                agy_foot_parts.append(str(agy_data["model"]))
+            p_3p = bucket_display_pct(agy_3p, mode)
+            if p_3p is not None:
+                agy_foot_parts.append(f"3P {p_3p:.0f}%")
+            agy_pace = compute_pace(bucket_display_pct(primary_a, "used"), primary_a.get("resets_at"), WEEKLY_WINDOW_SEC, now=now, mode=mode, lang=lang)
+            if agy_pace and not primary_a["expired"]:
+                agy_foot_parts.append(agy_pace["short"])
+            if not agy_foot_parts:
+                agy_foot_parts.append(self._t("hint_agy"))
+        self._agy_footer.configure(
+            text=truncate_text(" · ".join(agy_foot_parts), 42),
+            fg=pal["warn"] if (agy_auth_err or (agy_err and p_a is None)) else pal["text_muted"],
+        )
 
         # ---------------- Claude ----------------
         cld_data = self.state.get("claude") if isinstance(self.state.get("claude"), dict) else {}
@@ -4843,10 +4932,13 @@ class QuotaHUDApp:
                 empty_hint=self._t("waiting"), window_sec=SESSION_5H_WINDOW_SEC,
             ),
         ))
-        self._style_card_shell(self._card_refs["claude"]["shell"], border_override=pal["low"] if cld_crit else None)
-
         cld_status = self._last_refresh_status.get("claude")
+        cld_auth_err = self._is_auth_error("claude")
         cld_err = bool(cld_status and not cld_status[0] and cld_status[1])
+        self._style_card_shell(
+            self._card_refs["claude"]["shell"],
+            border_override=pal["warn"] if cld_auth_err else (pal["low"] if cld_crit else None),
+        )
         cld_foot_parts = []
         if cld_err:
             cld_foot_parts.append(f"⚠\uFE0E {cld_status[1]}")

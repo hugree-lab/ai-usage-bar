@@ -1,4 +1,4 @@
-# AI Usage Bar — macOS Guide (`v1.8.6`)
+# AI Usage Bar — macOS Guide (`v1.8.7`)
 
 ## Option 1: Install from `.dmg` (Apple Silicon)
 

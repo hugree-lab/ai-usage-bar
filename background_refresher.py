@@ -228,9 +228,40 @@ if sys.platform == "win32":
     _user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     _user32.CloseDesktop.restype = wintypes.BOOL
 
+    _user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    _user32.GetThreadDesktop.restype = wintypes.HANDLE
+
+    _user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    _user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
 
 _hidden_desk_lock = threading.Lock()
 _hidden_desk_handle: Optional[int] = None
+
+
+def _is_on_hidden_desktop() -> bool:
+    """Return True if this process/thread is already running on the invisible Win32 Desktop."""
+    if sys.platform != "win32" or _user32 is None or kernel32 is None:
+        return False
+    if os.environ.get("AIUSAGEBAR_HIDDEN_WORKER") == "1":
+        return True
+    try:
+        hdesk = _user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if hdesk:
+            buf = ctypes.create_unicode_buffer(256)
+            needed = wintypes.DWORD(0)
+            # UOI_NAME = 2
+            if _user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                return buf.value.lower() == HIDDEN_DESKTOP_NAME.lower()
+    except Exception:
+        pass
+    return False
 
 
 def _ensure_hidden_desktop() -> Optional[str]:
@@ -240,6 +271,8 @@ def _ensure_hidden_desktop() -> Optional[str]:
     global _hidden_desk_handle
     if sys.platform != "win32" or _user32 is None:
         return None
+    if _is_on_hidden_desktop():
+        return HIDDEN_DESKTOP_NAME
     with _hidden_desk_lock:
         if _hidden_desk_handle:
             return HIDDEN_DESKTOP_NAME
@@ -1293,7 +1326,7 @@ def _query_codex_app_server(codex_exe: str, timeout: float = 6.5) -> Optional[Di
     try:
         assert proc.stdin is not None
         reqs = [
-            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.6"}}},
+            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.7"}}},
             {"method": "initialized", "params": {}},
             {"method": "account/rateLimits/read", "id": 2, "params": {}},
         ]
@@ -1362,7 +1395,10 @@ def refresh_codex_silent(timeout: float = 7.0, lang: str = "ko") -> Tuple[bool, 
     return False, tr(lang, "ref_cdx_missing")
 
 
-def refresh_all_silent(enabled_providers: Optional[List[str]] = None, lang: str = "ko") -> Dict[str, Tuple[bool, str]]:
+def _refresh_all_in_process(
+    enabled_providers: Optional[List[str]] = None,
+    lang: str = "ko",
+) -> Dict[str, Tuple[bool, str]]:
     targets = set(enabled_providers or ["antigravity", "claude"])
     results: Dict[str, Tuple[bool, str]] = {}
     if "antigravity" in targets:
@@ -1372,3 +1408,122 @@ def refresh_all_silent(enabled_providers: Optional[List[str]] = None, lang: str 
     if "codex" in targets:
         results["codex"] = refresh_codex_silent(lang=lang)
     return results
+
+
+def _refresh_all_via_hidden_worker(
+    enabled_providers: List[str],
+    lang: str = "ko",
+) -> Optional[Dict[str, Tuple[bool, str]]]:
+    """Run all Windows CLI probes inside a dedicated subprocess born on `AIUsageBar_HiddenDesk`.
+
+    Why this is necessary on Windows 11:
+      `CreatePseudoConsole()` spawns `conhost.exe` inheriting the CALLING PROCESS's PEB
+      Desktop (`WinSta0\\Default`), even when `CreateProcessW` sets `lpDesktop` on the child
+      or `SetThreadDesktop` is called on a worker thread. Launching a lightweight worker
+      subprocess with `lpDesktop = AIUsageBar_HiddenDesk` sets the worker's PEB Desktop
+      before `CreatePseudoConsole()` is ever called, isolating 100% of `conhost.exe`,
+      `PseudoConsoleWindow`, `cmd.exe`, and grandchild consoles off the interactive desktop.
+    """
+    if sys.platform != "win32" or not _ensure_hidden_desktop():
+        return None
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = DATA_DIR / f".refresh_worker_{os.getpid()}_{threading.get_ident()}.json"
+    prov_csv = ",".join(enabled_providers)
+    safe_lang = "en" if str(lang).lower() == "en" else "ko"
+
+    if getattr(sys, "frozen", False):
+        cmd_line = (
+            f'"{sys.executable}" --refresh-worker '
+            f'--lang {safe_lang} --providers {prov_csv} --out "{out_path}"'
+        )
+    else:
+        entry_script = Path(__file__).resolve().parent / "hud_app.py"
+        if not entry_script.exists():
+            entry_script = Path(__file__).resolve()
+        cmd_line = (
+            f'"{sys.executable}" "{entry_script}" --refresh-worker '
+            f'--lang {safe_lang} --providers {prov_csv} --out "{out_path}"'
+        )
+
+    # Budget enough time for sequential probes (agy 12s + claude 13s + codex 7s + margin)
+    timeout_sec = max(20.0, 14.0 * max(1, len(enabled_providers)) + 6.0)
+    try:
+        out_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    try:
+        _rc, _stdout = _run_hidden_capture(cmd_line, cwd=str(DATA_DIR), timeout=timeout_sec)
+        if out_path.exists():
+            raw = out_path.read_text(encoding="utf-8", errors="replace").strip()
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    parsed: Dict[str, Tuple[bool, str]] = {}
+                    for k, v in data.items():
+                        if isinstance(v, list) and len(v) >= 2:
+                            parsed[str(k)] = (bool(v[0]), str(v[1]))
+                    if parsed:
+                        return parsed
+    except Exception:
+        pass
+    finally:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+def run_refresh_worker_cli(argv: List[str]) -> int:
+    """Entry point for `--refresh-worker` subprocess running on `AIUsageBar_HiddenDesk`."""
+    os.environ["AIUSAGEBAR_HIDDEN_WORKER"] = "1"
+    lang = "ko"
+    providers: List[str] = ["antigravity", "claude"]
+    out_file: Optional[Path] = None
+
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--lang" and i + 1 < len(argv):
+            lang = argv[i + 1]
+            i += 2
+        elif tok == "--providers" and i + 1 < len(argv):
+            providers = [p.strip() for p in argv[i + 1].split(",") if p.strip()]
+            i += 2
+        elif tok == "--out" and i + 1 < len(argv):
+            out_file = Path(argv[i + 1])
+            i += 2
+        else:
+            i += 1
+
+    results = _refresh_all_in_process(providers, lang=lang)
+    payload = json.dumps({k: [bool(v[0]), str(v[1])] for k, v in results.items()}, ensure_ascii=False)
+    if out_file is not None:
+        try:
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out_file.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(out_file)
+        except OSError:
+            pass
+    else:
+        try:
+            print(payload)
+        except Exception:
+            pass
+    return 0
+
+
+def refresh_all_silent(enabled_providers: Optional[List[str]] = None, lang: str = "ko") -> Dict[str, Tuple[bool, str]]:
+    targets = list(enabled_providers or ["antigravity", "claude"])
+    if sys.platform == "win32" and not _is_on_hidden_desktop():
+        isolated = _refresh_all_via_hidden_worker(targets, lang=lang)
+        if isolated is not None:
+            return isolated
+    return _refresh_all_in_process(targets, lang=lang)
+
+
+if __name__ == "__main__" and "--refresh-worker" in sys.argv:
+    raise SystemExit(run_refresh_worker_cli(sys.argv[1:]))

@@ -110,6 +110,11 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "hint_cld": "claude 로그인(구독) 후 자동 수신",
         "hint_cld_sync": "Claude Pro/Max 자동 동기화",
         "hint_cdx": "codex CLI / 세션 기록 자동 연동",
+        "auth_req_short": "⚠\uFE0E 로그인",
+        "auth_req_ring": "⚠\uFE0E 로그인",
+        "auth_hint_cld": "/login",
+        "auth_hint_agy": "agy 실행",
+        "tray_auth_req": "⚠\uFE0E 로그인 필요",
 
         # Detail bottom bar
         "lbl_providers": "표시 AI",
@@ -467,6 +472,11 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "hint_cld": "Sign in to Claude Pro/Max via `/login`",
         "hint_cld_sync": "Claude Pro/Max auto sync",
         "hint_cdx": "Auto-reads Codex CLI / session logs",
+        "auth_req_short": "⚠\uFE0E Sign in",
+        "auth_req_ring": "⚠\uFE0E Sign in",
+        "auth_hint_cld": "/login",
+        "auth_hint_agy": "run agy",
+        "tray_auth_req": "⚠\uFE0E Sign-in required",
 
         # Detail bottom bar
         "lbl_providers": "Providers",
