@@ -711,7 +711,7 @@ def _spawn_conpty(
     hidden_desk = _ensure_hidden_desktop()
     if hidden_desk:
         si.StartupInfo.lpDesktop = hidden_desk
-    si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
     si.StartupInfo.wShowWindow = SW_HIDE
     si.lpAttributeList = ctypes.addressof(attr_buf)
     pi = _PROCESS_INFORMATION()
@@ -1346,7 +1346,7 @@ def _query_codex_app_server(codex_exe: str, timeout: float = 6.5) -> Optional[Di
     try:
         assert proc.stdin is not None
         reqs = [
-            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.8"}}},
+            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.9"}}},
             {"method": "initialized", "params": {}},
             {"method": "account/rateLimits/read", "id": 2, "params": {}},
         ]

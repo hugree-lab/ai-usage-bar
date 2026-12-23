@@ -138,6 +138,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
 
         # Context menu
         "menu_refresh": "지금 새로고침",
+        "menu_login_prov": "{name} 로그인 창 열기...",
         "menu_details": "상세 보기",
         "menu_primary_5h": "5시간 우선 표시",
         "menu_topmost": "항상 최상위 고정",
@@ -158,11 +159,14 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tip_updated_slim": "갱신: {age} · 우측 클릭: 5h↔모델별",
         "tip_updated_dbl": "갱신: {age} · 더블클릭: 상세 보기",
         "tip_click_refresh": "↻ 클릭으로 즉시 갱신 · 더블클릭: 상세 보기",
+        "tip_auth_click": "클릭(⚠\uFE0E 로그인): 로그인 창 바로 열기",
         "tray_wk_prefix": "주간",
 
         # Notifications
         "noti_test_title": "AI Usage Bar 알림 테스트",
         "noti_test_body": "데스크톱 알림이 정상적으로 동작하고 있습니다.",
+        "noti_auth_title": "{name} CLI 로그인 만료",
+        "noti_auth_body": "위젯의 ⚠\uFE0E 로그인을 클릭해 구독 계정으로 다시 로그인하세요.",
         "noti_reset_title": "{label} 한도 초기화",
         "noti_reset_body": "할당량이 리셋되어 다시 사용할 수 있습니다.",
         "noti_reset_new_body": "새 주기 할당량이 초기화되었습니다.",
@@ -326,7 +330,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
             "• 데스크톱 앱·웹만 사용해도 공식 CLI(agy / claude)를 숨김 조회해 사용량 차감 없이 자동 갱신합니다.\n"
             "• 5분 이상 입력이 없으면 백그라운드 조회를 쉬고, 복귀 시 자동으로 최신 값을 불러옵니다.\n"
             "• Antigravity: 터미널에서 `agy` 1회 실행 후 Google 계정 로그인\n"
-            "• Claude: 터미널에서 `claude` → `/login` 시 반드시 구독 계정(Claude account with subscription) 선택\n"
+            "• Claude: 터미널에서 `claude auth login --claudeai` 실행 (또는 위젯의 ⚠\uFE0E 로그인 클릭)\n"
             "• Codex (선택): `codex` CLI 설치/로그인 또는 세션 기록 자동 감지"
         ),
 
@@ -500,6 +504,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
 
         # Context menu
         "menu_refresh": "Refresh Now",
+        "menu_login_prov": "Sign in to {name}...",
         "menu_details": "Show Details",
         "menu_primary_5h": "Prioritize 5h Session",
         "menu_topmost": "Always on Top",
@@ -520,11 +525,14 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tip_updated_slim": "Updated: {age} · Click right: 5h↔Model",
         "tip_updated_dbl": "Updated: {age} · Double-click: Details",
         "tip_click_refresh": "Click ↻ to refresh · Double-click: Details",
+        "tip_auth_click": "Click (⚠\uFE0E Sign in): Open sign-in window",
         "tray_wk_prefix": "Wk",
 
         # Notifications
         "noti_test_title": "AI Usage Bar Test Alert",
         "noti_test_body": "Desktop notifications are working properly.",
+        "noti_auth_title": "{name} CLI Sign-In Expired",
+        "noti_auth_body": "Click ⚠\uFE0E Sign in on the widget to sign back in with your subscription.",
         "noti_reset_title": "{label} Quota Reset",
         "noti_reset_body": "Your quota window has reset and is ready to use.",
         "noti_reset_new_body": "A fresh quota window has started.",
@@ -688,7 +696,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
             "• Works even if you only use desktop/web apps: polls official CLIs in a hidden console with zero usage deducted.\n"
             "• Automatically pauses polling after 5 minutes of inactivity and resumes when you return.\n"
             "• Antigravity: run `agy` once in terminal and sign in with your Google account.\n"
-            "• Claude: run `claude` → `/login` and select 'Claude account with subscription' (Pro/Max).\n"
+            "• Claude: run `claude auth login --claudeai` (or click ⚠\uFE0E Sign in right on the widget).\n"
             "• Codex (optional): install & sign in to `codex` CLI or let it read local session logs."
         ),
 

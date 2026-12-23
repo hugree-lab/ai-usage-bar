@@ -22,6 +22,7 @@ if __name__ == "__main__" and "--refresh-worker" in sys.argv:
 
 import ctypes
 import queue
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -35,6 +36,8 @@ if sys.platform == "win32":
 from background_refresher import read_latest_codex_session_limits, refresh_all_silent
 from hooks_manager import (
     ensure_default_hooks_if_unset,
+    find_agy_cli,
+    find_claude_cli,
     install_agy_hook,
     install_claude_hook,
     perform_clean_uninstall,
@@ -1938,6 +1941,8 @@ class QuotaHUDApp:
         # Per-provider last silent refresh result for onboarding/diagnostic hints
         self._last_refresh_status: Dict[str, Tuple[bool, str]] = {}
         self._pending_refresh_results: Optional[Dict[str, Tuple[bool, str]]] = None
+        self._notified_auth_expired: set[str] = set()
+        self._login_launching: set[str] = set()
 
         # Notification state seeded from initial state so startup never fires stale alerts
         self._notified_milestones: set[tuple] = set()
@@ -3111,7 +3116,10 @@ class QuotaHUDApp:
         )
         sub_lbl.grid(row=0, column=4, padx=(4, 0), sticky="e")
 
-        def on_sub_press(event: tk.Event) -> Optional[str]:
+        def on_sub_press(event: tk.Event, p: str = prov) -> Optional[str]:
+            if self._is_auth_error(p):
+                self._launch_cli_login(p)
+                return "break"
             if self._compact_style() == "slim":
                 self._toggle_slim_sub_metric()
                 return "break"
@@ -3146,7 +3154,17 @@ class QuotaHUDApp:
             font=self._font_mono, width=8, anchor="e",
         )
         sub_5h.grid(row=1, column=4, padx=(4, 0), pady=(1, 0), sticky="e")
-        self._bind_drag(sub_5h)
+
+        def on_sub5h_press(event: tk.Event, p: str = prov) -> Optional[str]:
+            if self._is_auth_error(p):
+                self._launch_cli_login(p)
+                return "break"
+            self._on_drag_start(event)
+            return None
+
+        sub_5h.bind("<ButtonPress-1>", on_sub5h_press)
+        sub_5h.bind("<B1-Motion>", self._on_drag_move)
+        sub_5h.bind("<ButtonRelease-1>", self._on_drag_end)
 
         row1_widgets = [lbl_5h, bar_5h, pct_5h, sub_5h]
         all_widgets = [row, dot, name_lbl, bar, pct_lbl, sub_lbl] + row1_widgets
@@ -3202,7 +3220,17 @@ class QuotaHUDApp:
             font=self._font_ring_sub, justify="center",
         )
         sub_lbl.pack(pady=(1, 0))
-        self._bind_drag(sub_lbl)
+
+        def on_ring_sub_press(event: tk.Event, p: str = prov) -> Optional[str]:
+            if self._is_auth_error(p):
+                self._launch_cli_login(p)
+                return "break"
+            self._on_drag_start(event)
+            return None
+
+        sub_lbl.bind("<ButtonPress-1>", on_ring_sub_press)
+        sub_lbl.bind("<B1-Motion>", self._on_drag_move)
+        sub_lbl.bind("<ButtonRelease-1>", self._on_drag_end)
 
         widgets = [card, canvas, name_lbl, sub_lbl]
         for w in widgets:
@@ -3298,6 +3326,10 @@ class QuotaHUDApp:
         }
         self._agy_footer = tk.Label(agy_card, text="", bg=card_bg, fg=pal["text_muted"], font=self._font_small, anchor="w")
         self._agy_footer.pack(fill="x", pady=(3, 0))
+        self._agy_footer.bind(
+            "<Button-1>",
+            lambda _e: self._launch_cli_login("antigravity") if self._is_auth_error("antigravity") else None,
+        )
         self._card_refs["antigravity"] = {
             "shell": agy_shell, "card": agy_card, "top": agy_top, "title": agy_title,
             "btn_up": agy_up, "btn_dn": agy_dn,
@@ -3325,6 +3357,10 @@ class QuotaHUDApp:
         }
         self._cld_footer = tk.Label(cld_card, text="", bg=card_bg, fg=pal["text_muted"], font=self._font_small, anchor="w")
         self._cld_footer.pack(fill="x", pady=(3, 0))
+        self._cld_footer.bind(
+            "<Button-1>",
+            lambda _e: self._launch_cli_login("claude") if self._is_auth_error("claude") else None,
+        )
         self._card_refs["claude"] = {
             "shell": cld_shell, "card": cld_card, "top": cld_top, "title": cld_title,
             "btn_up": cld_up, "btn_dn": cld_dn,
@@ -3594,6 +3630,8 @@ class QuotaHUDApp:
         status = self._last_refresh_status.get(prov)
         if status and not status[0] and status[1]:
             lines.append(f"⚠\uFE0E {status[1]}")
+            if self._is_auth_error(prov, now=now):
+                lines.append(self._t("tip_auth_click"))
         q_ts = pdata.get("quota_updated_at") or pdata.get("updated_at")
         if q_ts:
             age = format_relative_age(q_ts, now, lang=lang)
@@ -3683,6 +3721,17 @@ class QuotaHUDApp:
                 icon="↻",
                 command=self._trigger_refresh,
             ),
+        ]
+        for prov in self._enabled_providers():
+            if prov in ("claude", "antigravity") and self._is_auth_error(prov):
+                items.append(
+                    FluentMenuItem(
+                        label=self._t("menu_login_prov", name=PROVIDER_META[prov][0]),
+                        icon="🔑",
+                        command=lambda p=prov: self._launch_cli_login(p),
+                    )
+                )
+        items.extend([
             FluentMenuItem(
                 label=self._t("menu_details"),
                 checked=expanded,
@@ -3731,7 +3780,7 @@ class QuotaHUDApp:
                 danger=True,
                 command=self._quit,
             ),
-        ]
+        ])
 
         force_dark = None if system_surface else self._is_dark_theme()
         FluentPopupMenu(self.root, items, x, y, system_surface=system_surface, force_dark=force_dark)
@@ -3833,6 +3882,8 @@ class QuotaHUDApp:
                     self._snap_to_taskbar()
                 elif action == "toggle_startup":
                     self._toggle_startup()
+                elif action == "refresh_now":
+                    self._trigger_refresh()
                 elif action == "refresh_done":
                     self._refreshing = False
                     self._last_mtime = self._get_state_mtime()
@@ -3847,9 +3898,25 @@ class QuotaHUDApp:
                                 # If quota_state.json just received fresh quota during this cycle, ignore transient error
                                 if qts > 0.0 and (now_ts - qts) < 120.0:
                                     self._last_refresh_status.pop(prov, None)
+                                    self._notified_auth_expired.discard(prov)
                                     continue
+                            else:
+                                self._notified_auth_expired.discard(prov)
                             self._last_refresh_status[prov] = res
                         self._pending_refresh_results = None
+                    # One-time desktop notification when an enabled provider's CLI login expires
+                    if bool(self.cfg.get("notifications", True)) and hasattr(self, "tray"):
+                        for prov in self._enabled_providers():
+                            if self._is_auth_error(prov, now=now_ts):
+                                if prov not in self._notified_auth_expired:
+                                    self._notified_auth_expired.add(prov)
+                                    self.tray.notify(
+                                        self._t("noti_auth_title", name=PROVIDER_META[prov][0]),
+                                        self._t("noti_auth_body"),
+                                        warning=True,
+                                    )
+                            else:
+                                self._notified_auth_expired.discard(prov)
                     self._render_icon_btn(self._btn_refresh)
                     append_history_snapshot(self.state, now_ts)
                     self._check_notifications(now_ts)
@@ -4155,6 +4222,58 @@ class QuotaHUDApp:
 
         threading.Thread(target=_worker, name="QuotaRefreshThread", daemon=True).start()
 
+    def _launch_cli_login(self, prov: str) -> None:
+        """Open an interactive CLI sign-in flow on user click and auto-refresh once complete."""
+        if prov not in ("claude", "antigravity") or prov in self._login_launching:
+            return
+        FluentTooltip.hide_active()
+        self._login_launching.add(prov)
+
+        def _worker() -> None:
+            try:
+                if prov == "claude":
+                    cli_exe = find_claude_cli()
+                    if not cli_exe:
+                        return
+                    if sys.platform == "win32":
+                        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+                        t0 = time.time()
+                        proc = subprocess.Popen(
+                            [cli_exe, "auth", "login", "--claudeai"],
+                            cwd=str(Path.home()),
+                            creationflags=flags,
+                        )
+                        rc = proc.wait()
+                        # Fallback for older Claude CLI builds without `auth login` subcommand
+                        if rc != 0 and (time.time() - t0) < 2.5:
+                            proc2 = subprocess.Popen([cli_exe], cwd=str(Path.home()), creationflags=flags)
+                            proc2.wait()
+                    elif sys.platform == "darwin":
+                        esc = cli_exe.replace("\\", "\\\\").replace('"', '\\"')
+                        script = f'tell application "Terminal" to do script "\\"{esc}\\" auth login --claudeai"\ntell application "Terminal" to activate'
+                        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5.0)
+                        time.sleep(8.0)
+                else:
+                    cli_exe = find_agy_cli()
+                    if not cli_exe:
+                        return
+                    if sys.platform == "win32":
+                        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+                        proc = subprocess.Popen([cli_exe], cwd=str(Path.home()), creationflags=flags)
+                        proc.wait()
+                    elif sys.platform == "darwin":
+                        esc = cli_exe.replace("\\", "\\\\").replace('"', '\\"')
+                        script = f'tell application "Terminal" to do script "\\"{esc}\\""\ntell application "Terminal" to activate'
+                        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5.0)
+                        time.sleep(8.0)
+                self._action_queue.put("refresh_now")
+            except Exception:
+                pass
+            finally:
+                self._login_launching.discard(prov)
+
+        threading.Thread(target=_worker, name=f"CliLogin_{prov}", daemon=True).start()
+
     def _auto_refresh_tick(self) -> None:
         interval = self._refresh_interval_sec()
         if self.cfg.get("auto_refresh", True) and not self._refreshing:
@@ -4333,6 +4452,7 @@ class QuotaHUDApp:
                 new_qts = float(new_p.get("quota_updated_at") or new_p.get("updated_at") or 0.0)
                 if new_qts > prev_qts:
                     self._last_refresh_status.pop(prov, None)
+                    self._notified_auth_expired.discard(prov)
             append_history_snapshot(self.state, now)
 
         self._check_notifications(now)
@@ -4817,6 +4937,12 @@ class QuotaHUDApp:
                     font=self._font_ring_sub_bold if bot_urgent else self._font_ring_sub,
                 )
 
+        # Dynamic hand cursor on clickable auth-expired labels
+        row["sub"].configure(cursor="hand2" if (auth_err or style == "slim") else "")
+        row["sub_5h"].configure(cursor="hand2" if auth_err else "")
+        if style == "ring":
+            self._ring_cards[prov]["sub"].configure(cursor="hand2" if auth_err else "")
+
         return tray_info
 
     def _diagnostic_hint(self, prov: str, fallback: str) -> str:
@@ -4897,6 +5023,7 @@ class QuotaHUDApp:
         self._agy_footer.configure(
             text=truncate_text(" · ".join(agy_foot_parts), 42),
             fg=pal["warn"] if (agy_auth_err or (agy_err and p_a is None)) else pal["text_muted"],
+            cursor="hand2" if agy_auth_err else "",
         )
 
         # ---------------- Claude ----------------
@@ -4966,6 +5093,7 @@ class QuotaHUDApp:
         self._cld_footer.configure(
             text=truncate_text(" · ".join(cld_foot_parts), 42),
             fg=pal["warn"] if cld_err else pal["text_muted"],
+            cursor="hand2" if cld_auth_err else "",
         )
 
         # ---------------- Codex ----------------

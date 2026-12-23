@@ -105,9 +105,9 @@ Even if you mainly use the **Claude Desktop / Web** or **Antigravity Desktop** a
 1. Open a terminal in any normal project folder and run `claude`.
 2. If prompted with *"Do you trust the files in this folder?"*, accept it once (required so silent `/usage` checks work in a trusted folder).
 3. Run `/login` inside Claude Code and **be sure to select `Claude account with subscription`** (not Console / API Usage Billing, which does not expose 5-hour or 7-day subscription quotas).
-4. **If Claude stops updating later** (e.g., after a Claude Code CLI auto-update or OAuth session expiry, or if the widget shows `⚠ Claude Pro/Max sign-in required (/login)`):
-   - Check status with `claude auth status` (should show `"loggedIn": true`).
-   - Run `claude` → `/login` → select **`Claude account with subscription`** once to restore live syncing, then click `↻` on the widget.
+4. **If Claude stops updating later** (e.g., after a Claude Code CLI auto-update or OAuth session expiry, or when the widget notifies you and shows `⚠ Sign in`):
+   - **Fastest:** Click **`⚠ Sign in`** right on the widget (or **Right-Click → Sign in to Claude...**) to launch `claude auth login --claudeai` directly in a browser window; the widget auto-refreshes once you finish.
+   - **From terminal:** Run `claude auth login --claudeai` (or check status with `claude auth status`).
 
 ### 2. Antigravity (`agy`)
 1. Install the official `agy` CLI (the Windows Setup Wizard can install it automatically, or run `irm https://antigravity.google/cli/install.ps1 | iex` in PowerShell).
@@ -137,7 +137,7 @@ python3 macos/build_macos.py
 ```
 
 ### Automated Releases (GitHub Actions)
-Pushing a version tag (e.g. `git tag v1.8.8 && git push origin v1.8.8`) automatically builds both **`AIUsageBar-Setup.exe`** (Windows) and **`AIUsageBar-macOS.dmg`** (macOS) via [`.github/workflows/release.yml`](.github/workflows/release.yml) and publishes them to GitHub Releases.
+Pushing a version tag (e.g. `git tag v1.8.9 && git push origin v1.8.9`) automatically builds both **`AIUsageBar-Setup.exe`** (Windows) and **`AIUsageBar-macOS.dmg`** (macOS) via [`.github/workflows/release.yml`](.github/workflows/release.yml) and publishes them to GitHub Releases.
 
 ---
 
