@@ -61,6 +61,9 @@ HIDDEN_DESKTOP_NAME = "AIUsageBar_HiddenDesk"
 # Only the literal "true" works; agy silently ignores "1".
 AGY_PROBE_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
 
+# Precaution: the /usage probe is killed after a few seconds, too short for a self-update.
+CLAUDE_PROBE_ENV = {"DISABLE_AUTOUPDATER": "1"}
+
 REFRESH_LOG_PATH = DATA_DIR / "refresh.log"
 REFRESH_LOG_MAX_BYTES = 256 * 1024
 HOOK_FRESH_SEC = 90.0  # quota this recent can only come from a CLI hook, not our previous probe
@@ -1180,7 +1183,7 @@ def refresh_claude_silent(timeout: float = 13.0, lang: str = "ko") -> Tuple[bool
                             return True
             return False
 
-        return _spawn_conpty(cmd_line, cwd, 120, 45, timeout, _on_tick)
+        return _spawn_conpty(cmd_line, cwd, 120, 45, timeout, _on_tick, extra_env=CLAUDE_PROBE_ENV)
 
     probe_cfg = _ensure_claude_probe_settings()
     if probe_cfg is not None:

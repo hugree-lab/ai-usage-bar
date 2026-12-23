@@ -1,4 +1,4 @@
-"""Regression tests: the silent `agy` probe must never start agy's self-updater.
+"""Regression tests: silent probes must never start a CLI's self-updater.
 
 agy checks for updates every 15 minutes and spawns a detached `agy --bg-updater`, whose
 console grandchild is handed off to Windows Terminal on the user's visible desktop.
@@ -30,6 +30,15 @@ class ProbeEnvTests(unittest.TestCase):
             br.refresh_antigravity_silent()
         # agy only honours the literal "true"; "1" is silently ignored.
         self.assertEqual(spawn.call_args.kwargs.get("extra_env"), {VAR: "true"})
+
+    def test_claude_probe_disables_self_updater(self) -> None:
+        with mock.patch.object(br, "find_claude_cli", return_value="claude"), mock.patch.object(
+            br, "_check_claude_auth_status", return_value=True
+        ), mock.patch.object(br, "_find_trusted_claude_cwd", return_value="."), mock.patch.object(
+            br, "_ensure_claude_probe_settings", return_value=None
+        ), mock.patch.object(br, "_spawn_conpty", return_value=br._VTScreen()) as spawn:
+            br.refresh_claude_silent()
+        self.assertEqual(spawn.call_args.kwargs.get("extra_env"), {"DISABLE_AUTOUPDATER": "1"})
 
     def test_extra_env_reaches_child_without_touching_parent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
