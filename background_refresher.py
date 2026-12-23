@@ -228,6 +228,9 @@ if sys.platform == "win32":
     _user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     _user32.CloseDesktop.restype = wintypes.BOOL
 
+    _user32.GetProcessWindowStation.argtypes = []
+    _user32.GetProcessWindowStation.restype = wintypes.HANDLE
+
     _user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
     _user32.GetThreadDesktop.restype = wintypes.HANDLE
 
@@ -243,6 +246,22 @@ if sys.platform == "win32":
 
 _hidden_desk_lock = threading.Lock()
 _hidden_desk_handle: Optional[int] = None
+
+
+def _hidden_desktop_full_name() -> str:
+    """Return fully-qualified `WindowStation\\Desktop` name (e.g. `WinSta0\\AIUsageBar_HiddenDesk`)."""
+    if sys.platform == "win32" and _user32 is not None:
+        try:
+            hwsta = _user32.GetProcessWindowStation()
+            if hwsta:
+                buf = ctypes.create_unicode_buffer(256)
+                needed = wintypes.DWORD(0)
+                if _user32.GetUserObjectInformationW(hwsta, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                    if buf.value:
+                        return f"{buf.value}\\{HIDDEN_DESKTOP_NAME}"
+        except Exception:
+            pass
+    return HIDDEN_DESKTOP_NAME
 
 
 def _is_on_hidden_desktop() -> bool:
@@ -271,16 +290,17 @@ def _ensure_hidden_desktop() -> Optional[str]:
     global _hidden_desk_handle
     if sys.platform != "win32" or _user32 is None:
         return None
+    full_name = _hidden_desktop_full_name()
     if _is_on_hidden_desktop():
-        return HIDDEN_DESKTOP_NAME
+        return full_name
     with _hidden_desk_lock:
         if _hidden_desk_handle:
-            return HIDDEN_DESKTOP_NAME
+            return full_name
         try:
             h = _user32.CreateDesktopW(HIDDEN_DESKTOP_NAME, None, None, 0, DESKTOP_ALL_ACCESS, None)
             if h:
                 _hidden_desk_handle = int(h)
-                return HIDDEN_DESKTOP_NAME
+                return full_name
         except Exception:
             pass
     return None
@@ -691,7 +711,7 @@ def _spawn_conpty(
     hidden_desk = _ensure_hidden_desktop()
     if hidden_desk:
         si.StartupInfo.lpDesktop = hidden_desk
-    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+    si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW
     si.StartupInfo.wShowWindow = SW_HIDE
     si.lpAttributeList = ctypes.addressof(attr_buf)
     pi = _PROCESS_INFORMATION()
@@ -797,7 +817,7 @@ def _cleanup_new_agy_logs(log_dir: Path, before_names: set[str]) -> None:
                 time.sleep(0.08)
 
 
-def refresh_antigravity_silent(timeout: float = 12.0, lang: str = "ko") -> Tuple[bool, str]:
+def refresh_antigravity_silent(timeout: float = 15.0, lang: str = "ko") -> Tuple[bool, str]:
     agy_exe = find_agy_cli()
     if not agy_exe:
         return False, tr(lang, "ref_agy_missing")
@@ -806,27 +826,22 @@ def refresh_antigravity_silent(timeout: float = 12.0, lang: str = "ko") -> Tuple
     prev_agy = prev_state.get("antigravity") or {}
     prev_qts = float(prev_agy.get("quota_updated_at") or prev_agy.get("updated_at") or 0.0)
     flags: Dict[str, Any] = {
-        "sent_usage": False,
         "first_update_at": None,
         "seen_ts": prev_qts,
     }
 
-    def _on_tick(_scr: _VTScreen, elapsed: float, send: Callable[[bytes], None]) -> bool:
+    def _on_tick(_scr: _VTScreen, elapsed: float, _send: Callable[[bytes], None]) -> bool:
         cur = load_state()
         cur_agy = cur.get("antigravity") or {}
         cur_qts = float(cur_agy.get("quota_updated_at") or 0.0)
 
         # Wait until agy completes login & server quota reload (quota_updated_at only bumps
-        # when real quota buckets are received, never on the empty pre-login startup tick)
+        # when real quota buckets are received, never on the empty pre-login startup tick).
+        # Do NOT blindly send `/usage` mid-startup because it can disrupt boot/news banners.
         if cur_qts > flags["seen_ts"]:
             flags["seen_ts"] = cur_qts
             if flags["first_update_at"] is None:
                 flags["first_update_at"] = elapsed
-
-        # If agy hasn't pushed fresh quota after 3.5s, trigger `/usage` explicitly
-        if not flags["sent_usage"] and flags["first_update_at"] is None and elapsed >= 3.5:
-            flags["sent_usage"] = True
-            send(b"/usage\r")
 
         # Give 1.0s settle window after first quota update in case a second fresh fetch lands
         if flags["first_update_at"] is not None and (elapsed - flags["first_update_at"]) >= 1.0:
@@ -850,7 +865,12 @@ def refresh_antigravity_silent(timeout: float = 12.0, lang: str = "ko") -> Tuple
 
     if scr is not None:
         low = scr.text().lower()
-        if "sign in" in low or "login" in low or "authenticate" in low:
+        # Only report login required when the screen clearly shows an unauthenticated sign-in
+        # prompt and does NOT already display a signed-in user email or plan header.
+        has_signed_in_header = ("@" in low) or ("google ai" in low) or ("gemini " in low)
+        if not has_signed_in_header and any(
+            k in low for k in ("sign in with google", "press enter to sign in", "not logged in", "authenticate with google")
+        ):
             return False, tr(lang, "ref_agy_login")
     return False, tr(lang, "ref_agy_timeout")
 
@@ -1326,7 +1346,7 @@ def _query_codex_app_server(codex_exe: str, timeout: float = 6.5) -> Optional[Di
     try:
         assert proc.stdin is not None
         reqs = [
-            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.7"}}},
+            {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "AIUsageBar", "version": "1.8.8"}}},
             {"method": "initialized", "params": {}},
             {"method": "account/rateLimits/read", "id": 2, "params": {}},
         ]
@@ -1446,8 +1466,8 @@ def _refresh_all_via_hidden_worker(
             f'--lang {safe_lang} --providers {prov_csv} --out "{out_path}"'
         )
 
-    # Budget enough time for sequential probes (agy 12s + claude 13s + codex 7s + margin)
-    timeout_sec = max(20.0, 14.0 * max(1, len(enabled_providers)) + 6.0)
+    # Budget enough time for sequential probes (agy 15s + claude 13s + codex 7s + margin)
+    timeout_sec = max(24.0, 16.0 * max(1, len(enabled_providers)) + 6.0)
     try:
         out_path.unlink(missing_ok=True)
     except OSError:
@@ -1519,9 +1539,13 @@ def run_refresh_worker_cli(argv: List[str]) -> int:
 def refresh_all_silent(enabled_providers: Optional[List[str]] = None, lang: str = "ko") -> Dict[str, Tuple[bool, str]]:
     targets = list(enabled_providers or ["antigravity", "claude"])
     if sys.platform == "win32" and not _is_on_hidden_desktop():
-        isolated = _refresh_all_via_hidden_worker(targets, lang=lang)
-        if isolated is not None:
-            return isolated
+        if _ensure_hidden_desktop():
+            isolated = _refresh_all_via_hidden_worker(targets, lang=lang)
+            if isolated is not None:
+                return isolated
+            # Never fall back to in-process ConPTY on the interactive desktop if hidden desktop
+            # is available — return soft timeout instead of risking any console flash.
+            return {p: (False, tr(lang, "ref_agy_timeout") if p == "antigravity" else tr(lang, "ref_cld_timeout")) for p in targets}
     return _refresh_all_in_process(targets, lang=lang)
 
 

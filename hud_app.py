@@ -3835,13 +3835,22 @@ class QuotaHUDApp:
                     self._toggle_startup()
                 elif action == "refresh_done":
                     self._refreshing = False
-                    if self._pending_refresh_results is not None:
-                        self._last_refresh_status.update(self._pending_refresh_results)
-                        self._pending_refresh_results = None
-                    self._render_icon_btn(self._btn_refresh)
                     self._last_mtime = self._get_state_mtime()
                     self.state = load_state()
                     now_ts = time.time()
+                    if self._pending_refresh_results is not None:
+                        for prov, res in self._pending_refresh_results.items():
+                            ok_r, _msg_r = res
+                            if not ok_r:
+                                pdata = self.state.get(prov) if isinstance(self.state.get(prov), dict) else {}
+                                qts = float(pdata.get("quota_updated_at") or 0.0)
+                                # If quota_state.json just received fresh quota during this cycle, ignore transient error
+                                if qts > 0.0 and (now_ts - qts) < 120.0:
+                                    self._last_refresh_status.pop(prov, None)
+                                    continue
+                            self._last_refresh_status[prov] = res
+                        self._pending_refresh_results = None
+                    self._render_icon_btn(self._btn_refresh)
                     append_history_snapshot(self.state, now_ts)
                     self._check_notifications(now_ts)
                     self._refresh_ui(force_tray=True)
@@ -4441,12 +4450,20 @@ class QuotaHUDApp:
         )
         return crit
 
-    def _is_auth_error(self, prov: str) -> bool:
+    def _is_auth_error(self, prov: str, now: Optional[float] = None) -> bool:
         st = self._last_refresh_status.get(prov)
         if not st or st[0] or not st[1]:
             return False
         low = str(st[1]).lower()
-        return any(tok in low for tok in ("/login", "로그인", "sign in", "sign-in", "신뢰", "trust"))
+        if not any(tok in low for tok in ("/login", "로그인", "sign in", "sign-in", "신뢰", "trust")):
+            return False
+        # Never show an auth-expired warning if fresh quota arrived within the last 15 minutes
+        pdata = self.state.get(prov) if isinstance(self.state.get(prov), dict) else {}
+        qts = float(pdata.get("quota_updated_at") or 0.0)
+        ref_now = time.time() if now is None else now
+        if qts > 0.0 and (ref_now - qts) < 900.0:
+            return False
+        return True
 
     def _auth_hint_for(self, prov: str) -> str:
         if prov == "claude":
@@ -4484,7 +4501,7 @@ class QuotaHUDApp:
         accent = pal[accent_key]
         inner_accent = pal[inner_key]
         reset_word = self._t("reset_short")
-        auth_err = self._is_auth_error(prov)
+        auth_err = self._is_auth_error(prov, now=now)
 
         if is_5h_pri:
             top_bkt, bot_bkt = s5_bkt, wk_bkt
@@ -4517,7 +4534,7 @@ class QuotaHUDApp:
         top_warn = (not auth_err) and p_top is not None and not exp_top and is_warn_level(p_top, mode)
         bot_urgent = (not auth_err) and emph and p_bot is not None and not exp_bot and is_warn_level(p_bot, mode)
         bot_crit = (not auth_err) and emph and p_bot is not None and not exp_bot and is_crit_level(p_bot, mode)
-        border_override = pal["warn"] if auth_err else (pal["low"] if (top_crit or bot_crit) else None)
+        border_override = pal["low"] if (top_crit or bot_crit) else None
 
         ut = self._ui_theme()
         mood = "warn" if auth_err else ("crit" if (top_crit or bot_crit) else ("warn" if (top_warn or bot_urgent) else "ok"))
@@ -4537,6 +4554,10 @@ class QuotaHUDApp:
             bar_col_bot = col_bot
             sec_row_tag = bot_tag
 
+        # Softly mute cached bars when CLI auth expired (never wipe out bars completely!)
+        eff_bar_top = pal["text_muted"] if auth_err else bar_col_top
+        eff_bar_bot = pal["text_muted"] if auth_err else bar_col_bot
+
         # ---------------- Row view ("dual" & "slim") ----------------
         row = self._rows[prov]
         hi_col = pal.get("bevel_hi", "#FFFFFF")
@@ -4552,61 +4573,52 @@ class QuotaHUDApp:
                 and ((disp_top - top_marker >= 15.0) if is_used else (top_marker - disp_top >= 15.0))
             )
             hare_mood = "crit" if top_crit else ("warn" if (top_warn or ahead) else "ok")
-            r_photo = self._get_hare_photo(bar_col_top, hare_mood)
+            r_photo = self._get_hare_photo(eff_bar_top, hare_mood)
             t_photo = self._get_tortoise_photo()
         elif bar_style == "paper_sky" and style == "dual":
-            r_photo = self._get_paper_plane_photo(bar_col_top, "crit" if top_crit else "ok")
+            r_photo = self._get_paper_plane_photo(eff_bar_top, "crit" if top_crit else "ok")
         elif bar_style == "paper_sea" and style == "dual":
-            r_photo = self._get_paper_boat_photo(bar_col_top, "crit" if top_crit else "ok")
-        if auth_err:
-            # Surface expired/missing CLI sign-in right on the compact row so stale cached
-            # numbers from days ago are never mistaken for live quota.
-            auth_hint = self._auth_hint_for(prov)
-            row["pct"].configure(text="--%", fg=pal["warn"])
-            row["sub"].configure(text=self._t("auth_req_short"), fg=pal["warn"], font=self._font_small_bold)
+            r_photo = self._get_paper_boat_photo(eff_bar_top, "crit" if top_crit else "ok")
+        if p_top is None:
+            row["pct"].configure(text="--%", fg=pal["warn"] if auth_err else pal["text_muted"])
+            row["sub"].configure(
+                text=self._t("auth_req_short") if auth_err else empty_sub,
+                fg=pal["warn"] if auth_err else pal["text_muted"],
+                font=self._font_small_bold if auth_err else self._font_small,
+            )
             if style == "slim":
                 draw_stacked_dual_bar(
-                    row["bar"], None, pal["warn"], None, pal["warn"], width=102,
-                    track_color=pal["bg_track"], top_pace_pct=None, bot_pace_pct=None,
-                    marker_color=m_col, bot_urgent=False, bar_style=bar_style,
-                    border_color=pal["border"], highlight_color=hi_col,
-                )
-            else:
-                draw_rounded_bar(
-                    row["bar"], None, pal["warn"], width=102, height=pri_h,
-                    track_color=pal["bg_track"], bar_style=bar_style,
-                    border_color=pal["border"], highlight_color=hi_col,
-                    tortoise_photo=t_photo,
-                )
-            tray_tip = f"{self._t('tray_auth_req')} ({auth_hint})" if auth_hint else self._t("tray_auth_req")
-            tray_info = (None, tray_tip)
-        elif p_top is None:
-            row["pct"].configure(text="--%", fg=pal["text_muted"])
-            row["sub"].configure(text=empty_sub, fg=pal["text_muted"], font=self._font_small)
-            if style == "slim":
-                draw_stacked_dual_bar(
-                    row["bar"], None, bar_col_top, disp_bot, bar_col_bot, width=102,
+                    row["bar"], None, eff_bar_top, disp_bot, eff_bar_bot, width=102,
                     track_color=pal["bg_track"], top_pace_pct=None, bot_pace_pct=bot_marker,
                     marker_color=m_col, bot_urgent=bot_urgent, bar_style=bar_style,
                     border_color=pal["border"], highlight_color=hi_col,
                 )
             else:
                 draw_rounded_bar(
-                    row["bar"], None, bar_col_top, width=102, height=pri_h,
+                    row["bar"], None, eff_bar_top, width=102, height=pri_h,
                     track_color=pal["bg_track"], bar_style=bar_style,
                     border_color=pal["border"], highlight_color=hi_col,
                     tortoise_photo=t_photo,
                 )
-            tray_info = (None, empty_sub)
+            if auth_err:
+                auth_hint = self._auth_hint_for(prov)
+                tray_tip = f"{self._t('tray_auth_req')} ({auth_hint})" if auth_hint else self._t("tray_auth_req")
+                tray_info: Tuple[Optional[float], str] = (None, tray_tip)
+            else:
+                tray_info = (None, empty_sub)
         else:
             row["pct"].configure(
                 text=reset_word if exp_top else format_pct_compact(p_top, mode),
-                fg=col_top if exp_top or is_warn_level(p_top, mode) else pal["text_pri"],
+                fg=pal["text_muted"] if auth_err else (col_top if exp_top or is_warn_level(p_top, mode) else pal["text_pri"]),
             )
 
             # Decide right-hand badge text for top row
             sub_font = self._font_small
-            if style == "slim":
+            if auth_err:
+                sub_txt = self._t("auth_req_short")
+                sub_col = pal["warn"]
+                sub_font = self._font_small_bold
+            elif style == "slim":
                 if (slim_metric == "5h" or bot_crit) and p_bot is not None:
                     sub_txt = f"{sec_row_tag} {reset_word}" if exp_bot else f"{sec_row_tag} {format_pct_compact(p_bot, mode)}"
                     sub_col = col_bot if exp_bot or is_warn_level(p_bot, mode) else pal["text_sec"]
@@ -4639,71 +4651,75 @@ class QuotaHUDApp:
 
             if style == "slim":
                 draw_stacked_dual_bar(
-                    row["bar"], disp_top, bar_col_top, disp_bot, bar_col_bot, width=102,
-                    track_color=pal["bg_track"], top_pace_pct=top_marker, bot_pace_pct=bot_marker,
+                    row["bar"], disp_top, eff_bar_top, disp_bot, eff_bar_bot, width=102,
+                    track_color=pal["bg_track"], top_pace_pct=None if auth_err else top_marker,
+                    bot_pace_pct=None if auth_err else bot_marker,
                     marker_color=m_col, bot_urgent=bot_urgent, bar_style=bar_style,
                     border_color=pal["border"], highlight_color=hi_col,
                 )
             else:
                 draw_rounded_bar(
-                    row["bar"], disp_top, bar_col_top, width=102, height=pri_h,
-                    track_color=pal["bg_track"], pace_marker_pct=top_marker, marker_color=m_col,
+                    row["bar"], disp_top, eff_bar_top, width=102, height=pri_h,
+                    track_color=pal["bg_track"], pace_marker_pct=None if auth_err else top_marker, marker_color=m_col,
                     bar_style=bar_style, border_color=pal["border"], highlight_color=hi_col,
                     runner_photo=r_photo, tortoise_photo=t_photo,
                 )
 
             # Tray tooltip summary (follows active primary metric first)
-            parts = [f"{top_tag} {p_top:.0f}%"]
-            if p_bot is not None:
-                parts.append(f"{bot_tag} {p_bot:.0f}%")
-            if model_badge is not None:
-                parts.append(f"{model_badge[0]} {model_badge[1]:.0f}%")
-            tray_info = (disp_top, " · ".join(parts))
+            if auth_err:
+                auth_hint = self._auth_hint_for(prov)
+                tray_tip = f"{self._t('tray_auth_req')} ({auth_hint})" if auth_hint else self._t("tray_auth_req")
+                tray_info = (None, tray_tip)
+            else:
+                parts = [f"{top_tag} {p_top:.0f}%"]
+                if p_bot is not None:
+                    parts.append(f"{bot_tag} {p_bot:.0f}%")
+                if model_badge is not None:
+                    parts.append(f"{model_badge[0]} {model_badge[1]:.0f}%")
+                tray_info = (disp_top, " · ".join(parts))
 
         # Dual mode row 1 (secondary metric line — auto-emphasized when urgent)
         if style == "dual":
             row["lbl_5h"].configure(
                 text=sec_row_tag,
-                fg=bar_col_bot if (bot_urgent or ut == "rpg") else pal["text_muted"],
+                fg=eff_bar_bot if (bot_urgent or ut == "rpg") else pal["text_muted"],
                 font=self._font_mono_bold if (bot_urgent or ut == "rpg") else self._font_mono,
             )
             b_h = sec_urg_h if bot_urgent else sec_h
             if int(row["bar_5h"].cget("height")) != b_h:
                 row["bar_5h"].configure(height=b_h)
-            if auth_err:
+            if p_bot is None:
                 row["pct_5h"].configure(text="--%", fg=pal["text_muted"], font=self._font_pct_sm)
-                row["sub_5h"].configure(text=self._auth_hint_for(prov), fg=pal["warn"])
-                draw_rounded_bar(
-                    row["bar_5h"], None, pal["warn"], width=102, height=sec_h,
-                    track_color=pal["bg_track"], bar_style=bar_style,
-                    border_color=pal["border"], highlight_color=hi_col, is_secondary=True,
+                row["sub_5h"].configure(
+                    text=self._auth_hint_for(prov) if auth_err else "",
+                    fg=pal["warn"] if auth_err else pal["text_muted"],
                 )
-            elif p_bot is None:
-                row["pct_5h"].configure(text="--%", fg=pal["text_muted"], font=self._font_pct_sm)
-                row["sub_5h"].configure(text="", fg=pal["text_muted"])
                 draw_rounded_bar(
-                    row["bar_5h"], None, bar_col_bot, width=102, height=sec_h,
+                    row["bar_5h"], None, eff_bar_bot, width=102, height=sec_h,
                     track_color=pal["bg_track"], bar_style=bar_style,
                     border_color=pal["border"], highlight_color=hi_col, is_secondary=True,
                 )
             else:
                 row["pct_5h"].configure(
                     text=reset_word if exp_bot else format_pct_compact(p_bot, mode),
-                    fg=col_bot if exp_bot or is_warn_level(p_bot, mode) else pal["text_sec"],
+                    fg=pal["text_muted"] if auth_err else (col_bot if exp_bot or is_warn_level(p_bot, mode) else pal["text_sec"]),
                     font=self._font_pct if bot_crit else self._font_pct_sm,
                 )
                 cd_bot = format_countdown(bot_bkt["resets_at"], compact=True, now=now, lang=lang)
-                sub_bot_col = (
-                    pal["expired"] if exp_bot
-                    else (col_bot if bot_crit else (pal["text_pri"] if bot_urgent else pal["text_muted"]))
-                )
-                row["sub_5h"].configure(
-                    text=self._t("reset_done_short") if exp_bot else (cd_bot or bot_fallback),
-                    fg=sub_bot_col,
-                )
+                if auth_err:
+                    row["sub_5h"].configure(text=self._auth_hint_for(prov), fg=pal["warn"])
+                else:
+                    sub_bot_col = (
+                        pal["expired"] if exp_bot
+                        else (col_bot if bot_crit else (pal["text_pri"] if bot_urgent else pal["text_muted"]))
+                    )
+                    row["sub_5h"].configure(
+                        text=self._t("reset_done_short") if exp_bot else (cd_bot or bot_fallback),
+                        fg=sub_bot_col,
+                    )
                 draw_rounded_bar(
-                    row["bar_5h"], disp_bot, bar_col_bot, width=102, height=b_h,
-                    track_color=pal["bg_track"], pace_marker_pct=bot_marker, marker_color=m_col,
+                    row["bar_5h"], disp_bot, eff_bar_bot, width=102, height=b_h,
+                    track_color=pal["bg_track"], pace_marker_pct=None if auth_err else bot_marker, marker_color=m_col,
                     bar_style=bar_style, border_color=pal["border"], highlight_color=hi_col, is_secondary=True,
                 )
 
@@ -4724,11 +4740,6 @@ class QuotaHUDApp:
             if int(cv.cget("width")) != r_size:
                 cv.configure(width=r_size, height=r_size)
 
-            ring_outer_pct = None if auth_err else disp_top
-            ring_inner_pct = None if auth_err else disp_bot
-            ring_outer_col = pal["warn"] if auth_err else bar_col_top
-            ring_inner_col = pal["warn"] if auth_err else bar_col_bot
-
             cache_key = (
                 r_size,
                 ow,
@@ -4737,10 +4748,10 @@ class QuotaHUDApp:
                 pal["border"],
                 hi_col,
                 pal["bg_track"],
-                None if ring_outer_pct is None else round(ring_outer_pct, 1),
-                ring_outer_col,
-                None if ring_inner_pct is None else round(ring_inner_pct, 1),
-                ring_inner_col,
+                None if disp_top is None else round(disp_top, 1),
+                eff_bar_top,
+                None if disp_bot is None else round(disp_bot, 1),
+                eff_bar_bot,
             )
             cached = self._ring_photo_cache.get(prov)
             if cached is not None and cached[0] == cache_key:
@@ -4748,10 +4759,10 @@ class QuotaHUDApp:
             else:
                 png = render_dual_ring_png(
                     size=r_size,
-                    outer_pct=ring_outer_pct,
-                    outer_col=ring_outer_col,
-                    inner_pct=ring_inner_pct,
-                    inner_col=ring_inner_col,
+                    outer_pct=disp_top,
+                    outer_col=eff_bar_top,
+                    inner_pct=disp_bot,
+                    inner_col=eff_bar_bot,
                     track_col=pal["bg_track"],
                     outer_w=ow,
                     inner_w=eff_iw,
@@ -4765,18 +4776,15 @@ class QuotaHUDApp:
             rc["photo"] = photo
             cv.delete("all")
             cv.create_image(r_size // 2, r_size // 2, image=photo)
-            if auth_err:
-                center_txt = "⚠\uFE0E"
-                center_col = pal["warn"]
-            elif p_top is None:
-                center_txt = "--%"
-                center_col = pal["text_muted"]
+            if p_top is None:
+                center_txt = "⚠\uFE0E" if auth_err else "--%"
+                center_col = pal["warn"] if auth_err else pal["text_muted"]
             elif exp_top:
                 center_txt = reset_word
-                center_col = pal["expired"]
+                center_col = pal["text_muted"] if auth_err else pal["expired"]
             else:
                 center_txt = format_pct_compact(p_top, mode)
-                center_col = col_top if is_warn_level(p_top, mode) else pal["text_pri"]
+                center_col = pal["text_muted"] if auth_err else (col_top if is_warn_level(p_top, mode) else pal["text_pri"])
             cv.create_text(r_size // 2, r_size // 2, text=center_txt, fill=center_col, font=c_font)
 
             # Ring card bottom sub-text
@@ -4863,11 +4871,11 @@ class QuotaHUDApp:
             self._update_metric_slot(self._agy_slots["session_5h"], agy_5h, now, mode, empty_hint=self._t("waiting"), window_sec=SESSION_5H_WINDOW_SEC),
         ))
         agy_status = self._last_refresh_status.get("antigravity")
-        agy_auth_err = self._is_auth_error("antigravity")
+        agy_auth_err = self._is_auth_error("antigravity", now=now)
         agy_err = bool(agy_status and not agy_status[0] and agy_status[1])
         self._style_card_shell(
             self._card_refs["antigravity"]["shell"],
-            border_override=pal["warn"] if agy_auth_err else (pal["low"] if agy_crit else None),
+            border_override=pal["low"] if agy_crit else None,
         )
 
         agy_foot_parts = []
@@ -4933,11 +4941,11 @@ class QuotaHUDApp:
             ),
         ))
         cld_status = self._last_refresh_status.get("claude")
-        cld_auth_err = self._is_auth_error("claude")
+        cld_auth_err = self._is_auth_error("claude", now=now)
         cld_err = bool(cld_status and not cld_status[0] and cld_status[1])
         self._style_card_shell(
             self._card_refs["claude"]["shell"],
-            border_override=pal["warn"] if cld_auth_err else (pal["low"] if cld_crit else None),
+            border_override=pal["low"] if cld_crit else None,
         )
         cld_foot_parts = []
         if cld_err:
